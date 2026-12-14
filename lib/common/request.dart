@@ -20,6 +20,7 @@ class Request {
 
   late final Dio dio;
   late final Dio _clashDio;
+  late final Dio _directDio;
 
   /// Refuses an untrusted certificate even with the certificate check turned
   /// off, because what it fetches is installed, on Windows as administrator.
@@ -46,6 +47,17 @@ class Request {
         return client;
       },
     );
+    _directDio = Dio();
+    _directDio.httpClientAdapter = IOHttpClientAdapter(
+      createHttpClient: () {
+        final client = HttpClient();
+        client.findProxy = (Uri uri) {
+          client.userAgent = globalState.ua;
+          return 'DIRECT';
+        };
+        return client;
+      },
+    );
     releaseDio = Dio(BaseOptions(headers: {'User-Agent': browserUa}));
     releaseDio.httpClientAdapter = IOHttpClientAdapter(
       createHttpClient: () {
@@ -64,13 +76,23 @@ class Request {
     return FlClashHttpOverrides.findProxyForReader(read, uri);
   }
 
-  Future<Response<T>> _download<T>(String url, ResponseType responseType) {
+  Future<Response<T>> _download<T>(
+    String url,
+    ResponseType responseType, {
+    Map<String, Object>? extraHeaders,
+    bool forceDirect = false,
+  }) {
     final target = downloadTarget(url);
+    final mergedHeaders = <String, Object>{
+      ...target.headers,
+      ...?extraHeaders,
+    };
     final cancelToken = CancelToken();
-    return _clashDio
+    final client = forceDirect ? _directDio : _clashDio;
+    return client
         .getUri<T>(
           target.uri,
-          options: Options(responseType: responseType, headers: target.headers),
+          options: Options(responseType: responseType, headers: mergedHeaders),
           cancelToken: cancelToken,
         )
         .timeout(
@@ -85,9 +107,18 @@ class Request {
         );
   }
 
-  Future<Response<Uint8List>> getFileResponseForUrl(String url) async {
+  Future<Response<Uint8List>> getFileResponseForUrl(
+    String url, {
+    Map<String, Object>? extraHeaders,
+    bool forceDirect = false,
+  }) async {
     try {
-      return await _download<Uint8List>(url, ResponseType.bytes);
+      return await _download<Uint8List>(
+        url,
+        ResponseType.bytes,
+        extraHeaders: extraHeaders,
+        forceDirect: forceDirect,
+      );
     } catch (e) {
       commonPrint.log(
         'getFileResponseForUrl error ${compactError(e)}',
@@ -95,6 +126,39 @@ class Request {
       );
       rethrow;
     }
+  }
+
+  Future<void> postJsonWithFallback(
+    String url,
+    Map<String, Object?> data,
+  ) async {
+    final uri = Uri.parse(url);
+    const timeout = Duration(seconds: 8);
+    try {
+      await _clashDio
+          .postUri<void>(
+            uri,
+            data: data,
+            options: Options(
+              contentType: Headers.jsonContentType,
+              sendTimeout: timeout,
+              receiveTimeout: timeout,
+            ),
+          )
+          .timeout(timeout);
+      return;
+    } catch (_) {}
+    await _directDio
+        .postUri<void>(
+          uri,
+          data: data,
+          options: Options(
+            contentType: Headers.jsonContentType,
+            sendTimeout: timeout,
+            receiveTimeout: timeout,
+          ),
+        )
+        .timeout(timeout);
   }
 
   Future<Response<String>> getTextResponseForUrl(String url) async {

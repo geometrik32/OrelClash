@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'package:fl_clash/common/common.dart';
 import 'package:fl_clash/enum/enum.dart';
+import 'package:fl_clash/orel/orel_sync.dart';
 import 'package:freezed_annotation/freezed_annotation.dart';
 
 import 'clash_config.dart';
@@ -183,19 +184,30 @@ extension ProfileExtension on Profile {
   }
 
   Future<Profile> update({required ValidateConfig validate}) async {
-    final response = await request.getFileResponseForUrl(url);
+    final response = await orelSync.downloadProfile(
+      url,
+      (extraHeaders, {bool forceDirect = false}) =>
+          request.getFileResponseForUrl(
+            url,
+            extraHeaders: extraHeaders,
+            forceDirect: forceDirect,
+          ),
+    );
     final disposition = response.headers.value('content-disposition');
     final userinfo = response.headers.value('subscription-userinfo');
-    return copyWith(
+    final interval = orelSync.parseUpdateInterval(response.headers);
+    final rawBytes = decompressUnlabeled(response.data ?? Uint8List(0));
+    final subVer = orelSync.extractSubVer(response.headers, rawBytes);
+    final saved = await copyWith(
       label: label.takeFirstValid([
         getFileNameForDisposition(disposition),
         defaultLabel,
       ]),
+      autoUpdateDuration: interval ?? autoUpdateDuration,
       subscriptionInfo: SubscriptionInfo.formHString(userinfo),
-    ).saveFile(
-      decompressUnlabeled(response.data ?? Uint8List(0)),
-      validate: validate,
-    );
+    ).saveFile(rawBytes, validate: validate);
+    orelSync.markPendingAck(profileId: id, url: url, subVer: subVer);
+    return saved;
   }
 
   Future<Profile> saveFile(

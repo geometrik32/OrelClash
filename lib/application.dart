@@ -8,6 +8,7 @@ import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/l10n/l10n.dart';
 import 'package:fl_clash/manager/hotkey_manager.dart';
 import 'package:fl_clash/manager/manager.dart';
+import 'package:fl_clash/orel/orel_sync.dart';
 import 'package:fl_clash/plugins/app.dart';
 import 'package:fl_clash/providers/providers.dart';
 import 'package:fl_clash/state.dart';
@@ -57,7 +58,8 @@ class Application extends ConsumerStatefulWidget {
   ConsumerState<Application> createState() => ApplicationState();
 }
 
-class ApplicationState extends ConsumerState<Application> {
+class ApplicationState extends ConsumerState<Application>
+    with WidgetsBindingObserver {
   Timer? _autoUpdateProfilesTaskTimer;
   bool _preHasVpn = false;
   // Windows can only watch SIGINT and SIGHUP.
@@ -68,6 +70,7 @@ class ApplicationState extends ConsumerState<Application> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     SystemNavigator.setFrameworkHandlesBack(true);
     WidgetsBinding.instance.addPostFrameCallback((timeStamp) async {
       if (globalState.navigatorKey.currentContext != null) {
@@ -112,9 +115,22 @@ class ApplicationState extends ConsumerState<Application> {
     });
   }
 
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_triggerOrelAutoUpdate());
+    }
+  }
+
+  Future<void> _triggerOrelAutoUpdate() {
+    return orelSync.maybeAutoUpdate(
+      () => ref.read(profilesActionProvider.notifier).autoUpdateProfiles(),
+    );
+  }
+
   void _autoUpdateProfilesTask() {
     _autoUpdateProfilesTaskTimer = Timer(const Duration(minutes: 20), () async {
-      await ref.read(profilesActionProvider.notifier).autoUpdateProfiles();
+      await _triggerOrelAutoUpdate();
       await ref.read(resourcesActionProvider.notifier).autoUpdate();
       await ref.read(mitmModulesActionProvider.notifier).autoUpdate();
       if (!mounted) {
@@ -142,6 +158,11 @@ class ApplicationState extends ConsumerState<Application> {
       }
     }
     _preHasVpn = hasVpn;
+    Future<void>.delayed(const Duration(seconds: 2), () {
+      if (mounted) {
+        unawaited(_triggerOrelAutoUpdate());
+      }
+    });
   }
 
   @override
@@ -208,6 +229,7 @@ class ApplicationState extends ConsumerState<Application> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     linkManager.destroy();
     _autoUpdateProfilesTaskTimer?.cancel();
     super.dispose();

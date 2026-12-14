@@ -528,6 +528,12 @@ class SetupAction extends _$SetupAction {
       );
     });
     if (result != _SetupTaskResult.handoffToCoreRestart) {
+      unawaited(
+        orelSync.notifyProfileApplied(
+          ref.read(currentProfileIdProvider),
+          applied: result == _SetupTaskResult.completed,
+        ),
+      );
       return result;
     }
     // Release the current serial task before restartCore reapplies the profile.

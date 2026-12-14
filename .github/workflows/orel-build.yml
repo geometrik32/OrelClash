@@ -225,18 +225,37 @@ jobs:
     needs: [meta, build]
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout metadata
+        uses: actions/checkout@v4
+
       - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
           path: ./artifacts
           pattern: orel-*
-          merge-multiple: true
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ needs.meta.outputs.flutter_version }}
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Skip native build hooks
+        run: |
+          yq -i '.hooks.user_defines.setup.build_assets = false | .hooks.user_defines.rust_api.build_assets = false' pubspec.yaml
+
+      - name: Merge build manifests and SHA256SUMS
+        run: dart tool/package.dart merge artifacts/* --out dist
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.meta.outputs.tag }}
           name: OrelClash ${{ needs.meta.outputs.version }}
-          files: ./artifacts/*
+          files: ./dist/*
           prerelease: ${{ !startsWith(github.ref, 'refs/tags/') }}
           generate_release_notes: true

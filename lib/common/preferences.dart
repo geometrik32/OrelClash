@@ -183,6 +183,16 @@ class Preferences {
     final sharedPreferencesIns = await _store.value;
     await sharedPreferencesIns?.clear();
   }
+
+  Future<String?> getOrelDeviceId() async {
+    final sharedPreferencesIns = await _store.value;
+    return sharedPreferencesIns?.getString('orel_device_id');
+  }
+
+  Future<void> saveOrelDeviceId(String id) async {
+    final sharedPreferencesIns = await _store.value;
+    await sharedPreferencesIns?.setString('orel_device_id', id);
+  }
 }
 
 final preferences = Preferences();

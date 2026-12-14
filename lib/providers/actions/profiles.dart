@@ -57,7 +57,8 @@ class ProfilesAction extends _$ProfilesAction {
     return _core.validateConfigWithData(data);
   }
 
-  Future<void> autoUpdateProfiles() async {
+  Future<bool> autoUpdateProfiles() async {
+    var allOk = true;
     for (final id in [
       for (final profile in ref.read(profilesProvider)) profile.id,
     ]) {
@@ -72,9 +73,11 @@ class ProfilesAction extends _$ProfilesAction {
       try {
         await updateProfile(profile);
       } catch (e) {
+        allOk = false;
         commonPrint.log(compactError(e), logLevel: LogLevel.warning);
       }
     }
+    return allOk;
   }
 
   void putProfile(Profile profile) {
@@ -173,6 +176,7 @@ class ProfilesAction extends _$ProfilesAction {
       }
       final newProfile = latest.copyWith(
         label: latest.label.takeFirstValid([updated.label]),
+        autoUpdateDuration: updated.autoUpdateDuration,
         subscriptionInfo: updated.subscriptionInfo,
         lastUpdateDate: updated.lastUpdateDate,
       );
@@ -193,6 +197,7 @@ class ProfilesAction extends _$ProfilesAction {
             force: true,
           ),
         );
+        unawaited(orelSync.notifyProfileApplied(profile.id, applied: true));
       }
     } finally {
       if (operation != null) {
