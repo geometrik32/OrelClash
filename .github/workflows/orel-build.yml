@@ -225,8 +225,14 @@ jobs:
     needs: [meta, build]
     runs-on: ubuntu-latest
     steps:
+      - name: Use HTTPS for GitHub submodules
+        shell: bash
+        run: git config --global url."https://github.com/".insteadOf "git@github.com:"
+
       - name: Checkout metadata
         uses: actions/checkout@v4
+        with:
+          submodules: true
 
       - name: Download artifacts
         uses: actions/download-artifact@v4
@@ -247,6 +253,9 @@ jobs:
       - name: Skip native build hooks
         run: |
           yq -i '.hooks.user_defines.setup.build_assets = false | .hooks.user_defines.rust_api.build_assets = false' pubspec.yaml
+
+      - name: Run OrelSync unit tests
+        run: flutter test test/orel/orel_sync_test.dart
 
       - name: Merge build manifests and SHA256SUMS
         run: dart tool/package.dart merge artifacts/* --out dist
