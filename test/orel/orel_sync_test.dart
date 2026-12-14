@@ -8,15 +8,27 @@ void main() {
   group('OrelSync', () {
     test('parseUpdateInterval reads and clamps hours header', () {
       expect(
-        orelSync.parseUpdateInterval(Headers.fromMap({'profile-update-interval': ['1']})),
+        orelSync.parseUpdateInterval(
+          Headers.fromMap({
+            'profile-update-interval': ['1'],
+          }),
+        ),
         const Duration(hours: 1),
       );
       expect(
-        orelSync.parseUpdateInterval(Headers.fromMap({'profile-update-interval': ['500']})),
+        orelSync.parseUpdateInterval(
+          Headers.fromMap({
+            'profile-update-interval': ['500'],
+          }),
+        ),
         const Duration(hours: 168),
       );
       expect(
-        orelSync.parseUpdateInterval(Headers.fromMap({'profile-update-interval': ['0']})),
+        orelSync.parseUpdateInterval(
+          Headers.fromMap({
+            'profile-update-interval': ['0'],
+          }),
+        ),
         isNull,
       );
       expect(orelSync.parseUpdateInterval(Headers()), isNull);
@@ -26,7 +38,9 @@ void main() {
       final bytes = Uint8List.fromList([1, 2, 3]);
       expect(
         orelSync.extractSubVer(
-          Headers.fromMap({'x-orel-sub-ver': ['abcd1234']}),
+          Headers.fromMap({
+            'x-orel-sub-ver': ['abcd1234'],
+          }),
           bytes,
         ),
         'abcd1234',

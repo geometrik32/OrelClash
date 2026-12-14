@@ -128,14 +128,11 @@ class Request {
     }
   }
 
-  Future<void> postJsonWithFallback(
-    String url,
-    Map<String, Object?> data,
-  ) async {
+  Future<void> postJsonWithFallback(String url, Map<String, Object?> data) async {
     final uri = Uri.parse(url);
     const timeout = Duration(seconds: 8);
-    try {
-      await _clashDio
+    Future<void> postWith(Dio client) {
+      return client
           .postUri<void>(
             uri,
             data: data,
@@ -146,19 +143,13 @@ class Request {
             ),
           )
           .timeout(timeout);
+    }
+
+    try {
+      await postWith(_clashDio);
       return;
     } catch (_) {}
-    await _directDio
-        .postUri<void>(
-          uri,
-          data: data,
-          options: Options(
-            contentType: Headers.jsonContentType,
-            sendTimeout: timeout,
-            receiveTimeout: timeout,
-          ),
-        )
-        .timeout(timeout);
+    await postWith(_directDio);
   }
 
   Future<Response<String>> getTextResponseForUrl(String url) async {
