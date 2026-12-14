@@ -1,0 +1,242 @@
+name: OrelClash Build
+
+on:
+  push:
+    tags:
+      - 'orel-v*'
+  workflow_dispatch:
+    inputs:
+      env:
+        description: Build environment
+        required: true
+        default: stable
+        type: choice
+        options:
+          - stable
+          - pre
+      android_arch:
+        description: Android architectures
+        required: true
+        default: arm64
+        type: choice
+        options:
+          - arm64
+          - all
+      publish_release:
+        description: Create a GitHub Release (prerelease if no tag)
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: orel-build-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  meta:
+    runs-on: ubuntu-latest
+    outputs:
+      flutter_version: ${{ steps.vars.outputs.flutter_version }}
+      go_version: ${{ steps.vars.outputs.go_version }}
+      ndk_version: ${{ steps.vars.outputs.ndk_version }}
+      ca_bundle: ${{ steps.vars.outputs.ca_bundle }}
+      ca_sha256: ${{ steps.vars.outputs.ca_sha256 }}
+      version: ${{ steps.vars.outputs.version }}
+      tag: ${{ steps.vars.outputs.tag }}
+      package_tag: ${{ steps.vars.outputs.package_tag }}
+    steps:
+      - name: Checkout metadata files
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            .github/workflows/build.yaml
+            pubspec.yaml
+          sparse-checkout-cone-mode: false
+
+      - name: Read toolchain versions from upstream workflow
+        id: vars
+        shell: bash
+        run: |
+          flutter_ver=$(sed -n "s/^[[:space:]]*FLUTTER_VERSION:[[:space:]]*'\([^']*\)'.*/\1/p" .github/workflows/build.yaml | head -n1)
+          go_ver=$(sed -n "s/^[[:space:]]*GO_VERSION:[[:space:]]*'\([^']*\)'.*/\1/p" .github/workflows/build.yaml | head -n1)
+          ndk_ver=$(sed -n "s/^[[:space:]]*NDK_VERSION:[[:space:]]*\([^[:space:]]*\).*/\1/p" .github/workflows/build.yaml | head -n1)
+          ca_bundle=$(sed -n "s/^[[:space:]]*CA_BUNDLE:[[:space:]]*\([^[:space:]]*\).*/\1/p" .github/workflows/build.yaml | head -n1)
+          ca_sha256=$(sed -n "s/^[[:space:]]*CA_BUNDLE_SHA256:[[:space:]]*\([^[:space:]]*\).*/\1/p" .github/workflows/build.yaml | head -n1)
+
+          echo "flutter_version=${flutter_ver:-3.50.1}" >> "$GITHUB_OUTPUT"
+          echo "go_version=${go_ver:-1.27.1}" >> "$GITHUB_OUTPUT"
+          echo "ndk_version=${ndk_ver:-r28c}" >> "$GITHUB_OUTPUT"
+          echo "ca_bundle=${ca_bundle:-cacert-2026-09-25.pem}" >> "$GITHUB_OUTPUT"
+          echo "ca_sha256=${ca_sha256:-a41b5d356aea97a529fe27e0f7316d2f9d946d75927476cf9cf1b90637d00505}" >> "$GITHUB_OUTPUT"
+
+          cur_ver=$(sed -n 's/^version: *\([^ ]*\).*/\1/p' pubspec.yaml | head -n1)
+          name="${cur_ver%%+*}"
+          committed="${cur_ver#*+}"
+          if [[ "${{ github.ref_name }}" =~ ^orel-v([0-9]+\.[0-9]+\.[0-9]+)(-.*)?$ ]]; then
+            name="${BASH_REMATCH[1]}"
+          fi
+          build="$(date -u +%Y%m%d%H)"
+          if ((build <= ${committed:-0})); then
+            build=$((committed + 1))
+          fi
+          echo "version=$name+$build" >> "$GITHUB_OUTPUT"
+          if [[ "${{ github.ref }}" == refs/tags/orel-v* ]]; then
+            echo "tag=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+            echo "package_tag=${GITHUB_REF_NAME#orel-}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=orel-v$name-dev.$build" >> "$GITHUB_OUTPUT"
+            echo "package_tag=" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: meta
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: android
+            os: ubuntu-latest
+          - platform: windows
+            os: windows-2022
+            arch: amd64
+    steps:
+      - name: Enable git long paths (Windows)
+        if: matrix.platform == 'windows'
+        run: git config --global core.longpaths true
+
+      - name: Use HTTPS for GitHub submodules
+        shell: bash
+        run: git config --global url."https://github.com/".insteadOf "git@github.com:"
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Apply build version
+        shell: bash
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          sed "s/^version: .*/version: $VERSION/" pubspec.yaml > pubspec.yaml.tmp
+          mv pubspec.yaml.tmp pubspec.yaml
+
+      - name: Setup Android Signing
+        if: matrix.platform == 'android'
+        shell: bash
+        run: |
+          echo "${{ secrets.KEYSTORE }}" | base64 --decode > android/app/keystore.jks
+          {
+            echo "keyAlias=${{ secrets.KEY_ALIAS }}"
+            echo "storePassword=${{ secrets.STORE_PASSWORD }}"
+            echo "keyPassword=${{ secrets.KEY_PASSWORD }}"
+          } >> android/local.properties
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ needs.meta.outputs.go_version }}
+          cache-dependency-path: core/go.sum
+
+      - name: Setup Rust cache (Windows)
+        if: matrix.platform == 'windows'
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: orel-windows
+          workspaces: |
+            services/helper
+            plugins/rust_api/rust
+          cache-directories: .dart_tool/hooks_runner
+
+      - name: Setup Java (Android)
+        if: matrix.platform == 'android'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle (Android)
+        if: matrix.platform == 'android'
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Setup NDK (Android)
+        if: matrix.platform == 'android'
+        uses: nttld/setup-ndk@v1
+        id: build-ndk
+        with:
+          ndk-version: ${{ needs.meta.outputs.ndk_version }}
+          add-to-path: true
+          link-to-sdk: true
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ needs.meta.outputs.flutter_version }}
+          cache: true
+
+      - name: Get Flutter Dependencies
+        shell: bash
+        run: |
+          flutter --version
+          flutter pub get
+
+      - name: Fetch CA certificates
+        shell: bash
+        env:
+          CA_BUNDLE: ${{ needs.meta.outputs.ca_bundle }}
+          CA_BUNDLE_SHA256: ${{ needs.meta.outputs.ca_sha256 }}
+        run: |
+          bundle=core/Clash.Meta/component/ca/ca-certificates.crt
+          curl -fsSL --retry 3 -o "$bundle" "https://curl.se/ca/$CA_BUNDLE"
+          echo "$CA_BUNDLE_SHA256  $bundle" | sha256sum -c -
+
+      - name: Package ${{ matrix.platform }}
+        shell: bash
+        env:
+          ANDROID_NDK_HOME: ${{ steps.build-ndk.outputs.ndk-path }}
+          BUILD_ENV: ${{ inputs.env || 'stable' }}
+          ANDROID_ARCH: ${{ inputs.android_arch || 'arm64' }}
+          PKG_TAG: ${{ needs.meta.outputs.package_tag }}
+        run: |
+          args=("${{ matrix.platform }}" "--env" "$BUILD_ENV" "-v")
+          if [ "${{ matrix.platform }}" = "android" ] && [ "$ANDROID_ARCH" = "arm64" ]; then
+            args+=("--arch" "arm64")
+          fi
+          if [ -n "$PKG_TAG" ]; then
+            args+=("--tag" "$PKG_TAG")
+          fi
+          env -u GITHUB_REF_TYPE -u GITHUB_REF_NAME dart tool/package.dart "${args[@]}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: orel-${{ matrix.platform }}
+          path: ./dist
+          overwrite: true
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/') || inputs.publish_release == true
+    needs: [meta, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: ./artifacts
+          pattern: orel-*
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.meta.outputs.tag }}
+          name: OrelClash ${{ needs.meta.outputs.version }}
+          files: ./artifacts/*
+          prerelease: ${{ !startsWith(github.ref, 'refs/tags/') }}
+          generate_release_notes: true
