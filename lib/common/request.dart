@@ -83,16 +83,13 @@ class Request {
     bool forceDirect = false,
   }) {
     final target = downloadTarget(url);
-    final mergedHeaders = <String, Object>{
-      ...target.headers,
-      ...?extraHeaders,
-    };
+    final headers = <String, Object>{...target.headers, ...?extraHeaders};
     final cancelToken = CancelToken();
     final client = forceDirect ? _directDio : _clashDio;
     return client
         .getUri<T>(
           target.uri,
-          options: Options(responseType: responseType, headers: mergedHeaders),
+          options: Options(responseType: responseType, headers: headers),
           cancelToken: cancelToken,
         )
         .timeout(
@@ -128,7 +125,7 @@ class Request {
     }
   }
 
-  Future<void> postJsonWithFallback(String url, Map<String, Object?> data) async {
+  Future<void> postJson(String url, Map<String, Object?> data) async {
     final uri = Uri.parse(url);
     const timeout = Duration(seconds: 8);
     Future<void> postWith(Dio client) {

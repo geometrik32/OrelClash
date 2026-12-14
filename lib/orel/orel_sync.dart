@@ -196,7 +196,7 @@ class OrelSync {
     };
 
     try {
-      await request.postJsonWithFallback(ackUrl, payload);
+      await request.postJson(ackUrl, payload);
     } catch (e) {
       commonPrint.log(
         'OrelSync ack failed: ${compactError(e)}',
