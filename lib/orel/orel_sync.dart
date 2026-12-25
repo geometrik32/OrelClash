@@ -140,7 +140,7 @@ class OrelSync {
   }
 
   Duration? parseUpdateInterval(Headers headers) {
-    final raw = headers.value('profile-update-interval')?.trim();
+    final raw = headers['profile-update-interval']?.firstOrNull?.trim();
     if (raw == null || raw.isEmpty) return null;
     final hours = int.tryParse(raw);
     if (hours == null || hours <= 0) return null;
@@ -149,7 +149,7 @@ class OrelSync {
   }
 
   String extractSubVer(Headers headers, Uint8List bytes) {
-    final headerVer = headers.value('x-orel-sub-ver')?.trim();
+    final headerVer = headers['x-orel-sub-ver']?.firstOrNull?.trim();
     if (headerVer != null && headerVer.isNotEmpty) {
       return headerVer;
     }

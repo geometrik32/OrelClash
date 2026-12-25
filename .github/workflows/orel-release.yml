@@ -1,0 +1,408 @@
+name: OrelClash Auto-Release
+
+on:
+  schedule:
+    # Daily check for new official stable FlClash releases (04:17 UTC / 07:17 MSK)
+    - cron: '17 4 * * *'
+  push:
+    tags:
+      - 'v*-orel.*'
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: 'Upstream FlClash tag (empty = latest official stable release)'
+        required: false
+        default: ''
+        type: string
+      force_rebuild:
+        description: 'Rebuild with next -orel.N number even if this upstream version is already released'
+        required: false
+        default: false
+        type: boolean
+      publish_release:
+        description: 'Publish a GitHub Release (latest)'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: orel-release-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.plan.outputs.should_build }}
+      publish: ${{ steps.plan.outputs.publish }}
+      upstream_tag: ${{ steps.plan.outputs.upstream_tag }}
+      release_tag: ${{ steps.plan.outputs.release_tag }}
+      version: ${{ steps.plan.outputs.version }}
+      flutter_version: ${{ steps.plan.outputs.flutter_version }}
+      go_version: ${{ steps.plan.outputs.go_version }}
+      ndk_version: ${{ steps.plan.outputs.ndk_version }}
+      ca_bundle: ${{ steps.plan.outputs.ca_bundle }}
+      ca_sha256: ${{ steps.plan.outputs.ca_sha256 }}
+    steps:
+      - name: Determine target release and upstream toolchain
+        id: plan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_FULL: ${{ github.ref }}
+          REPO: ${{ github.repository }}
+          INPUT_TAG: ${{ inputs.upstream_tag }}
+          FORCE_REBUILD: ${{ inputs.force_rebuild }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import datetime, json, os, re, urllib.request, urllib.error
+
+          def gh_get(url):
+              req = urllib.request.Request(
+                  url,
+                  headers={
+                      "Accept": "application/vnd.github+json",
+                      "User-Agent": "OrelClash-AutoRelease",
+                      **({"Authorization": f"Bearer {os.environ['GH_TOKEN']}"} if "api.github.com" in url and os.environ.get("GH_TOKEN") else {}),
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  return resp.read().decode("utf-8")
+
+          def write_out(data):
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+                  for k, v in data.items():
+                      f.write(f"{k}={v}\n")
+              for k, v in data.items():
+                  print(f"{k}={v}")
+
+          event = os.environ["EVENT_NAME"]
+          ref_full = os.environ["REF_FULL"]
+          ref_name = os.environ["REF_NAME"]
+          repo = os.environ["REPO"]
+          input_tag = os.environ.get("INPUT_TAG", "").strip()
+          force = os.environ.get("FORCE_REBUILD", "false").lower() == "true"
+          input_publish = os.environ.get("INPUT_PUBLISH", "true").lower() == "true"
+
+          if event == "push" and ref_full.startswith("refs/tags/"):
+              m = re.match(r"^(v\d+\.\d+\.\d+)-orel\.(\d+)$", ref_name)
+              if not m:
+                  raise SystemExit(f"Unsupported tag format: {ref_name}")
+              upstream_tag = m.group(1)
+              release_tag = ref_name
+              publish = "true"
+              should_build = "true"
+          else:
+              if input_tag:
+                  upstream_tag = input_tag if input_tag.startswith("v") else f"v{input_tag}"
+              else:
+                  latest = json.loads(gh_get("https://api.github.com/repos/concord-net/FlClash/releases/latest"))
+                  upstream_tag = latest["tag_name"]
+
+              if not re.match(r"^v\d+\.\d+\.\d+$", upstream_tag):
+                  raise SystemExit(f"Upstream tag is not a stable release: {upstream_tag}")
+
+              # Inspect existing releases/tags for this upstream version
+              existing_tags = set()
+              try:
+                  rels = json.loads(gh_get(f"https://api.github.com/repos/{repo}/releases?per_page=100"))
+                  for r in rels:
+                      existing_tags.add(r.get("tag_name", ""))
+              except urllib.error.HTTPError as e:
+                  print(f"Warning: could not list releases: {e}")
+              try:
+                  tags = json.loads(gh_get(f"https://api.github.com/repos/{repo}/tags?per_page=100"))
+                  for t in tags:
+                      existing_tags.add(t.get("name", ""))
+              except urllib.error.HTTPError as e:
+                  print(f"Warning: could not list tags: {e}")
+
+              pattern = re.compile(rf"^{re.escape(upstream_tag)}-orel\.(\d+)$")
+              nums = [int(m.group(1)) for t in existing_tags if (m := pattern.match(t))]
+
+              if nums and not force:
+                  print(f"Upstream {upstream_tag} is already released as {upstream_tag}-orel.{max(nums)}. Skipping.")
+                  write_out({"should_build": "false", "publish": "false", "upstream_tag": upstream_tag})
+                  raise SystemExit(0)
+
+              next_num = (max(nums) + 1) if nums else 1
+              release_tag = f"{upstream_tag}-orel.{next_num}"
+              publish = "true" if (event == "schedule" or input_publish) else "false"
+              should_build = "true"
+
+          # Read toolchain versions directly from the clean upstream tag
+          wf = gh_get(f"https://raw.githubusercontent.com/concord-net/FlClash/{upstream_tag}/.github/workflows/build.yaml")
+          pubspec = gh_get(f"https://raw.githubusercontent.com/concord-net/FlClash/{upstream_tag}/pubspec.yaml")
+
+          def pick(regex, text, default=""):
+              m = re.search(regex, text, re.MULTILINE)
+              return m.group(1).strip() if m else default
+
+          flutter_ver = pick(r"^\s*FLUTTER_VERSION:\s*'([^']+)'", wf) or pick(r"^\s*FLUTTER_VERSION:\s*([^\s#]+)", wf, "3.50.3")
+          go_ver = pick(r"^\s*GO_VERSION:\s*'([^']+)'", wf) or pick(r"^\s*GO_VERSION:\s*([^\s#]+)", wf, "1.27.3")
+          ndk_ver = pick(r"^\s*NDK_VERSION:\s*'?([^'\s#]+)'?", wf, "r28c")
+          ca_bundle = pick(r"^\s*CA_BUNDLE:\s*'?([^'\s#]+)'?", wf, "cacert-2026-09-25.pem")
+          ca_sha256 = pick(r"^\s*CA_BUNDLE_SHA256:\s*'?([^'\s#]+)'?", wf, "a41b5d356aea97a529fe27e0f7316d2f9d946d75927476cf9cf1b90637d00505")
+
+          cur_ver = pick(r"^version:\s*([^\s#]+)", pubspec, f"{upstream_tag.lstrip('v')}+1")
+          committed = int(cur_ver.split("+", 1)[1]) if "+" in cur_ver and cur_ver.split("+", 1)[1].isdigit() else 0
+          build_num = int(datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d%H"))
+          if build_num <= committed:
+              build_num = committed + 1
+          version = f"{upstream_tag.lstrip('v')}+{build_num}"
+
+          write_out({
+              "should_build": should_build,
+              "publish": publish,
+              "upstream_tag": upstream_tag,
+              "release_tag": release_tag,
+              "version": version,
+              "flutter_version": flutter_ver,
+              "go_version": go_ver,
+              "ndk_version": ndk_ver,
+              "ca_bundle": ca_bundle,
+              "ca_sha256": ca_sha256,
+          })
+          PY
+
+  build:
+    if: needs.check.outputs.should_build == 'true'
+    needs: check
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: android
+            os: ubuntu-latest
+          - platform: windows
+            os: windows-2022
+            arch: amd64
+    steps:
+      - name: Enable git long paths (Windows)
+        if: matrix.platform == 'windows'
+        run: git config --global core.longpaths true
+
+      - name: Use HTTPS for GitHub submodules
+        shell: bash
+        run: git config --global url."https://github.com/".insteadOf "git@github.com:"
+
+      - name: Checkout clean upstream FlClash (${{ needs.check.outputs.upstream_tag }})
+        uses: actions/checkout@v4
+        with:
+          repository: concord-net/FlClash
+          ref: ${{ needs.check.outputs.upstream_tag }}
+          fetch-depth: 1
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Checkout OrelClash overlay module
+        uses: actions/checkout@v4
+        with:
+          path: _orel
+          fetch-depth: 1
+          submodules: false
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Apply OrelClash module and minimal overlay
+        shell: bash
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          rm -rf lib/orel test/orel
+          cp -r _orel/lib/orel lib/orel
+          cp -r _orel/test/orel test/orel
+          python _orel/tool/orel/apply_overlay.py .
+          rm -rf _orel
+          sed "s/^version: .*/version: $VERSION/" pubspec.yaml > pubspec.yaml.tmp
+          mv pubspec.yaml.tmp pubspec.yaml
+
+      - name: Setup Android Signing
+        if: matrix.platform == 'android'
+        shell: bash
+        run: |
+          echo "${{ secrets.KEYSTORE }}" | base64 --decode > android/app/keystore.jks
+          {
+            echo "keyAlias=${{ secrets.KEY_ALIAS }}"
+            echo "storePassword=${{ secrets.STORE_PASSWORD }}"
+            echo "keyPassword=${{ secrets.KEY_PASSWORD }}"
+          } >> android/local.properties
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ needs.check.outputs.go_version }}
+          cache-dependency-path: core/go.sum
+
+      - name: Setup Rust cache (Windows)
+        if: matrix.platform == 'windows'
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: orel-windows
+          workspaces: |
+            services/helper
+            plugins/rust_api/rust
+          cache-directories: .dart_tool/hooks_runner
+
+      - name: Setup Java (Android)
+        if: matrix.platform == 'android'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle (Android)
+        if: matrix.platform == 'android'
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Setup NDK (Android)
+        if: matrix.platform == 'android'
+        uses: nttld/setup-ndk@v1
+        id: build-ndk
+        with:
+          ndk-version: ${{ needs.check.outputs.ndk_version }}
+          add-to-path: true
+          link-to-sdk: true
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ needs.check.outputs.flutter_version }}
+          cache: true
+
+      - name: Get Flutter Dependencies
+        shell: bash
+        run: |
+          flutter --version
+          flutter pub get
+
+      - name: Run OrelSync unit tests
+        if: matrix.platform == 'android'
+        shell: bash
+        run: flutter test test/orel/orel_sync_test.dart
+
+      - name: Fetch CA certificates
+        shell: bash
+        env:
+          CA_BUNDLE: ${{ needs.check.outputs.ca_bundle }}
+          CA_BUNDLE_SHA256: ${{ needs.check.outputs.ca_sha256 }}
+        run: |
+          bundle=core/Clash.Meta/component/ca/ca-certificates.crt
+          curl -fsSL --retry 3 -o "$bundle" "https://curl.se/ca/$CA_BUNDLE"
+          echo "$CA_BUNDLE_SHA256  $bundle" | sha256sum -c -
+
+      - name: Package ${{ matrix.platform }}
+        shell: bash
+        env:
+          ANDROID_NDK_HOME: ${{ steps.build-ndk.outputs.ndk-path }}
+          PKG_TAG: ${{ needs.check.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          args=("${{ matrix.platform }}" "--env" "stable" "--tag" "$PKG_TAG" "-v")
+          if [ "${{ matrix.platform }}" = "android" ]; then
+            # Only modern 64-bit Android devices (arm64-v8a)
+            args+=("--arch" "arm64")
+          fi
+          env -u GITHUB_REF_TYPE -u GITHUB_REF_NAME dart tool/package.dart "${args[@]}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: orel-${{ matrix.platform }}
+          path: ./dist
+          overwrite: true
+
+  release:
+    if: needs.check.outputs.should_build == 'true' && needs.check.outputs.publish == 'true'
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Use HTTPS for GitHub submodules
+        shell: bash
+        run: git config --global url."https://github.com/".insteadOf "git@github.com:"
+
+      - name: Checkout clean upstream FlClash (${{ needs.check.outputs.upstream_tag }})
+        uses: actions/checkout@v4
+        with:
+          repository: concord-net/FlClash
+          ref: ${{ needs.check.outputs.upstream_tag }}
+          fetch-depth: 1
+          submodules: true
+          persist-credentials: false
+
+      - name: Checkout OrelClash overlay module
+        uses: actions/checkout@v4
+        with:
+          path: _orel
+          fetch-depth: 1
+          submodules: false
+          persist-credentials: false
+
+      - name: Apply OrelClash overlay for manifest merge
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp -r _orel/lib/orel lib/orel
+          cp -r _orel/test/orel test/orel
+          python3 _orel/tool/orel/apply_overlay.py .
+          rm -rf _orel
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: ./artifacts
+          pattern: orel-*
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ needs.check.outputs.flutter_version }}
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Merge build manifests and SHA256SUMS
+        run: dart tool/package.dart merge artifacts/* --out dist
+
+      - name: Prepare release notes
+        shell: bash
+        env:
+          UPSTREAM_TAG: ${{ needs.check.outputs.upstream_tag }}
+          RELEASE_TAG: ${{ needs.check.outputs.release_tag }}
+        run: |
+          cat > release_notes.md <<EOF
+          Автоматическая сборка **OrelClash** на базе официального релиза оригинального [FlClash ${UPSTREAM_TAG}](https://github.com/concord-net/FlClash/releases/tag/${UPSTREAM_TAG}).
+
+          - Включён изолированный модуль управления подписками **OrelSync**.
+          - **Windows (x64):** установщик (\`setup.exe\`) и переносная версия (\`portable.zip\`).
+          - **Android (arm64):** установочный файл (\`.apk\`) для современных 64-битных телефонов.
+          - Дальнейшие обновления приходят автоматически через встроенную проверку обновлений.
+          EOF
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.check.outputs.release_tag }}
+          target_commitish: ${{ github.sha }}
+          name: OrelClash ${{ needs.check.outputs.upstream_tag }}
+          body_path: release_notes.md
+          files: ./dist/*
+          prerelease: false
+          make_latest: 'true'
