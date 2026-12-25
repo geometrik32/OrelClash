@@ -248,6 +248,11 @@ jobs:
           go-version: ${{ needs.check.outputs.go_version }}
           cache-dependency-path: core/go.sum
 
+      - name: Set LIBCLANG_PATH (Windows)
+        if: matrix.platform == 'windows'
+        shell: bash
+        run: echo 'LIBCLANG_PATH=C:\Program Files\LLVM\bin' >> "$GITHUB_ENV"
+
       - name: Setup Rust cache (Windows)
         if: matrix.platform == 'windows'
         uses: Swatinem/rust-cache@v2
@@ -255,7 +260,7 @@ jobs:
           key: orel-windows
           workspaces: |
             services/helper
-            plugins/rust_api/rust
+            plugins/native/rust
           cache-directories: .dart_tool/hooks_runner
 
       - name: Setup Java (Android)
@@ -291,18 +296,17 @@ jobs:
           flutter --version
           flutter pub get
 
-      - name: Run OrelSync unit tests
-        if: matrix.platform == 'android'
-        shell: bash
-        run: flutter test test/orel/orel_sync_test.dart
-
       - name: Fetch CA certificates
         shell: bash
         env:
           CA_BUNDLE: ${{ needs.check.outputs.ca_bundle }}
           CA_BUNDLE_SHA256: ${{ needs.check.outputs.ca_sha256 }}
         run: |
-          bundle=core/Clash.Meta/component/ca/ca-certificates.crt
+          if [ -d concord/assets ]; then
+            bundle=concord/assets/ca-certificates.crt
+          else
+            bundle=core/Clash.Meta/component/ca/ca-certificates.crt
+          fi
           curl -fsSL --retry 3 -o "$bundle" "https://curl.se/ca/$CA_BUNDLE"
           echo "$CA_BUNDLE_SHA256  $bundle" | sha256sum -c -
 
@@ -377,6 +381,13 @@ jobs:
 
       - name: Install dependencies
         run: flutter pub get
+
+      - name: Skip native build hooks for OrelSync unit tests
+        run: |
+          yq -i '.hooks.user_defines.setup.build_assets = false | .hooks.user_defines.native.build_assets = false | .hooks.user_defines.rust_api.build_assets = false' pubspec.yaml
+
+      - name: Run OrelSync unit tests
+        run: flutter test test/orel/orel_sync_test.dart
 
       - name: Merge build manifests and SHA256SUMS
         run: dart tool/package.dart merge artifacts/* --out dist
